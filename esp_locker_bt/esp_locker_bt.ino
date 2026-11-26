@@ -8,6 +8,13 @@
  *   - El escaner USB (CDC-ACM) lee el QR del ticket ("L=<n>&I=..&T=..")
  *     o un QR "LOCKER:<n>", y libera ese casillero.
  *
+ * Modo administrador (teclado flotante de la HMI):
+ *   - "ADMIN:OK"  abre una sesion admin temporal (ADMIN_SESSION_MS) y
+ *                 sincroniza los cinco lkX en la Nextion.
+ *   - "OPEN=<n>"  abre el locker n siempre (pulsa actuador), este ocupado o no.
+ *   - "FREE=<n>"  libera el locker n solo si estaba ocupado.
+ *   - "ADMIN:OFF" cierra la sesion admin.
+ *
  * Arquitectura USB:
  *   - Un unico stack USB Host del ESP-IDF maneja hub + impresora + escaner.
  *     (TinyUSB no tiene clase printer y no puede coexistir con este stack.)
@@ -58,6 +65,7 @@ extern "C" void USBHostBoardInit(void);
 #define TRANSFER_TIMEOUT 5000
 #define SCAN_DEDUP_MS     2000
 #define ACTUATOR_PULSE_MS 1000
+#define ADMIN_SESSION_MS  300000UL
 
 HardwareSerial nextionSerial(2);
 
@@ -121,6 +129,11 @@ static SemaphoreHandle_t s_scannerSem = NULL;
 static PrintJob s_printer = {};
 static volatile bool s_scanAuthorized = false;
 
+// Sesion admin abierta por la HMI (teclado flotante). Se renueva con cada
+// comando admin y expira sola para no dejar los lockers liberables siempre.
+static bool s_adminAuthorized = false;
+static uint32_t s_adminLastMs = 0;
+
 static char s_scanLine[64];
 static uint8_t s_scanLen = 0;
 static char lastScanPayload[64] = "";
@@ -168,6 +181,43 @@ void sendToNextion(const char *msg){
   nextionSerial.write(0xFF);
   nextionSerial.write(0xFF);
   nextionSerial.flush();
+}
+
+/* ------------------------------------------------------------------ */
+/* Sesion admin (HMI)                                                 */
+/* ------------------------------------------------------------------ */
+
+bool adminSessionActive(){
+  if (!s_adminAuthorized) return false;
+
+  if (millis() - s_adminLastMs > ADMIN_SESSION_MS){
+    s_adminAuthorized = false;
+    return false;
+  }
+  return true;
+}
+
+void adminSessionTouch(){
+  s_adminLastMs = millis();
+}
+
+// Envia a la Nextion el estado real de los cinco lockers. La HMI usa lkX
+// para decidir que botones de liberacion quedan habilitados.
+void sendLockerStates(){
+  for (uint8_t i = 0; i < LOCKER_COUNT; i++){
+    char state[16];
+    snprintf(state, sizeof(state), "lk%d=%d", i + 1,
+             lockerState[i] == OCCUPIED ? 1 : 0);
+    sendToNextion(state);
+
+    char memory[24];
+    snprintf(memory, sizeof(memory), "wepo lk%d,%d", i + 1, i * 4);
+    sendToNextion(memory);
+  }
+
+  char stateMsg[20];
+  snprintf(stateMsg, sizeof(stateMsg), "LOCKER_STATE=%d", stateMask());
+  sendToNextion(stateMsg);
 }
 
 void loadState(){
@@ -476,6 +526,38 @@ void freeLocker(uint8_t locker){
   sendToNextion(stateMsg);
 }
 
+// Apertura manual desde el panel admin: SIEMPRE pulsa el actuador, aunque el
+// locker ya este libre. Si estaba ocupado, ademas lo deja libre y sincroniza
+// la HMI. Es el comando que deben usar los botones del panel admin.
+void adminOpenLocker(uint8_t locker){
+  if (locker < 1 || locker > LOCKER_COUNT) return;
+
+  uint8_t idx = locker - 1;
+
+  if (lockerState[idx] == OCCUPIED){
+    lockerState[idx] = FREE;
+
+    char key[8];
+    lockerKey(key, idx);
+    prefs.putBool(key, false);
+
+    char nextionLocker[16];
+    snprintf(nextionLocker, sizeof(nextionLocker), "lk%d=0", locker);
+    sendToNextion(nextionLocker);
+
+    char nextionMemory[20];
+    snprintf(nextionMemory, sizeof(nextionMemory), "wepo lk%d,%d", locker, idx * 4);
+    sendToNextion(nextionMemory);
+
+    char stateMsg[20];
+    snprintf(stateMsg, sizeof(stateMsg), "LOCKER_STATE=%d", stateMask());
+    sendToNextion(stateMsg);
+  }
+
+  Serial.printf("Locker %d abierto por admin\n", locker);
+  pulseActuator(locker);
+}
+
 void freeAllLockers(){
   bool changed = false;
 
@@ -641,9 +723,30 @@ void handleNextionCommand(const char *cmd){
   }
 
   if (strcmp(cmd, "ready") == 0){
-    char stateMsg[20];
-    snprintf(stateMsg, sizeof(stateMsg), "LOCKER_STATE=%d", stateMask());
-    sendToNextion(stateMsg);
+    sendLockerStates();
+    return;
+  }
+
+  if (strcmp(cmd, "ADMIN:OK") == 0){
+    s_adminAuthorized = true;
+    adminSessionTouch();
+    Serial.println("Modo ADMIN activo (HMI)");
+    sendLockerStates();
+    sendToNextion("sys0=1");   // bandera admin visible para la HMI
+    return;
+  }
+
+  if (strcmp(cmd, "ADMIN:OFF") == 0){
+    s_adminAuthorized = false;
+    Serial.println("Modo ADMIN cerrado (HMI)");
+    sendToNextion("sys0=0");
+    return;
+  }
+
+  if (strcmp(cmd, "ADMIN:PING") == 0){
+    if (s_adminAuthorized){
+      adminSessionTouch();
+    }
     return;
   }
 
@@ -686,8 +789,38 @@ void handleNextionCommand(const char *cmd){
     return;
   }
 
+  if (strncmp(cmd, "OPEN=", 5) == 0){
+    if (!adminSessionActive()){
+      Serial.printf("OPEN rechazado, sin sesion admin: %s\n", cmd + 5);
+      return;
+    }
+
+    uint8_t locker = (uint8_t)atoi(cmd + 5);
+    if (locker < 1 || locker > LOCKER_COUNT){
+      Serial.printf("Locker %d inexistente (HMI admin)\n", locker);
+      return;
+    }
+
+    adminSessionTouch();
+    adminOpenLocker(locker);
+    return;
+  }
+
   if (strncmp(cmd, "FREE=", 5) == 0){
-    freeLocker((uint8_t)atoi(cmd + 5));
+    if (!adminSessionActive()){
+      Serial.printf("FREE rechazado, sin sesion admin: %s\n", cmd + 5);
+      return;
+    }
+
+    uint8_t locker = (uint8_t)atoi(cmd + 5);
+    if (locker < 1 || locker > LOCKER_COUNT){
+      Serial.printf("Locker %d inexistente (HMI admin)\n", locker);
+      return;
+    }
+
+    adminSessionTouch();
+    Serial.printf("FREE %d solicitado por admin\n", locker);
+    freeLocker(locker);
     return;
   }
 }
@@ -1088,6 +1221,13 @@ void loop(){
     }
   }
   scanTestButtonWasPressed = scanTestButtonPressed;
+
+  static bool adminWasActive = false;
+  bool adminNow = adminSessionActive();
+  if (adminWasActive && !adminNow){
+    Serial.println("Sesion admin expirada");
+  }
+  adminWasActive = adminNow;
 
   delay(1);
 }

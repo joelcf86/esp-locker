@@ -150,7 +150,11 @@ Todos los comandos son cadenas terminadas por `FF FF FF`.
 
 ```text
 LOCKER:<n>     seleccionar y ocupar locker n
-FREE=<n>       liberar locker n manualmente
+ADMIN:OK       abrir sesion admin (teclado flotante validado en la HMI)
+ADMIN:OFF      cerrar sesion admin
+ADMIN:PING     renovar la sesion admin sin sincronizar estados
+OPEN=<n>       abrir locker n (pulsa actuador siempre, ocupado o libre)
+FREE=<n>       liberar locker n solo si estaba ocupado
 LANG:ES        imprimir siguientes tickets en espanol
 LANG:EN        imprimir siguientes tickets en ingles
 SCAN:ON        permitir una lectura para liberar locker
@@ -160,6 +164,38 @@ ready          solicitar sincronizacion de estados
 ```
 
 Tambien se aceptan `LANG=ES` y `LANG=EN`.
+
+### Sesion admin
+
+La HMI valida el PIN y luego envia:
+
+```text
+ADMIN:OK
+```
+
+El firmware abre una sesion de 5 minutos, sincroniza los cinco `lkX` con
+`wepo` y responde con `sys0=1`. Mientras la sesion este activa acepta:
+
+```text
+OPEN=1
+OPEN=2
+OPEN=3
+OPEN=4
+OPEN=5
+```
+
+`OPEN=<n>` pulsa el actuador siempre, aunque el locker ya este libre. Si estaba
+ocupado, ademas lo deja libre y actualiza la HMI. Es el comando que usan los
+botones del panel de administracion.
+
+`FREE=<n>` solo libera si estaba ocupado; si ya estaba libre no hace nada.
+
+Cada comando admin renueva el tiempo de la sesion. Al salir, la HMI envia
+`ADMIN:OFF` y el firmware responde `sys0=0`. Sin sesion admin, `OPEN=` y
+`FREE=` se ignoran y solo quedan registrados en el monitor serie.
+
+El boton fisico GPIO47 y el comando de consola `free <n>` no pasan por la
+sesion admin: son mantenimiento local.
 
 El idioma se debe enviar antes de `LOCKER:<n>`. Ejemplos:
 
